@@ -1,0 +1,155 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# PocketNode: менеджер серверов в Termux.
+# Вызывается приложением (через RUN_COMMAND) и вручную: bash ~/pocketnode/pn <команда>
+#
+#   setup               первая установка пакетов, Paper, настройка Termux
+#   up | down           поднять / опустить сеть Tailscale (+ открыть порты друзьям)
+#   start | stop <id>   id: mc | web | bot
+#   deploy <id> <url>   git clone/pull кода для web или bot и перезапуск
+#   status              что сейчас запущено
+
+ROOT="$HOME/pocketnode"
+CONF="$ROOT/pn.conf"
+MC_MEM="1G"          # переопределяется в pn.conf, например: MC_MEM="1500M"
+HOSTNAME_TS="pocketnode"
+[ -f "$CONF" ] && . "$CONF"
+
+TS() { tailscale --socket="$ROOT/ts.sock" "$@"; }
+has() { tmux has-session -t "$1" 2>/dev/null; }
+log() { printf '[pn] %s\n' "$*"; }
+any_running() { has mc || has web || has bot; }
+
+setup() {
+  mkdir -p "$ROOT"/{mc,www,bot}
+  if [ "$(readlink -f "$0")" != "$ROOT/pn" ]; then cp "$0" "$ROOT/pn"; fi
+  chmod +x "$ROOT/pn"
+
+  # Разрешаем приложению PocketNode запускать команды в Termux.
+  mkdir -p "$HOME/.termux"
+  grep -qs '^allow-external-apps' "$HOME/.termux/termux.properties" \
+    || echo 'allow-external-apps=true' >> "$HOME/.termux/termux.properties"
+  termux-reload-settings 2>/dev/null
+
+  log "Устанавливаю пакеты..."
+  pkg update -y
+  pkg install -y openjdk-21 nodejs python git tmux jq curl tailscale \
+    || { log "Не удалось поставить пакеты"; exit 1; }
+
+  if [ ! -f "$ROOT/mc/paper.jar" ]; then
+    log "Скачиваю Paper (Minecraft)..."
+    api="https://api.papermc.io/v2/projects/paper"
+    ver=$(curl -fsSL "$api" | jq -r '.versions[-1]')
+    build=$(curl -fsSL "$api/versions/$ver" | jq -r '.builds[-1]')
+    name=$(curl -fsSL "$api/versions/$ver/builds/$build" | jq -r '.downloads.application.name')
+    if curl -fsSL -o "$ROOT/mc/paper.jar" "$api/versions/$ver/builds/$build/downloads/$name"; then
+      log "Paper $ver (build $build) скачан"
+    else
+      log "Paper не скачался. Положи paper.jar в $ROOT/mc/ вручную."
+    fi
+  fi
+
+  if [ ! -f "$ROOT/mc/eula.txt" ]; then
+    printf 'Принимаешь Minecraft EULA (https://aka.ms/MinecraftEULA)? [y/N] '
+    read -r a
+    if [ "$a" = "y" ] || [ "$a" = "Y" ]; then echo "eula=true" > "$ROOT/mc/eula.txt"; fi
+  fi
+
+  [ -f "$ROOT/www/index.html" ] || echo '<h1>PocketNode работает</h1>' > "$ROOT/www/index.html"
+  log "Готово. Вернись в приложение PocketNode и включи узел."
+}
+
+up() {
+  termux-wake-lock 2>/dev/null
+  has ts || tmux new -d -s ts \
+    "exec tailscaled --tun=userspace-networking --socket=$ROOT/ts.sock --state=$ROOT/ts.state"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$ROOT/ts.sock" ] && break; sleep 1; done
+
+  # При первом входе tailscale печатает ссылку: сразу открываем её в браузере.
+  TS up --hostname="$HOSTNAME_TS" 2>&1 | while IFS= read -r line; do
+    echo "$line"
+    url=$(printf '%s' "$line" | grep -o 'https://login\.tailscale\.com/[^ ]*')
+    [ -n "$url" ] && am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1
+  done
+
+  # В userspace-режиме входящие подключения нужно пробросить явно.
+  TS serve --bg --tcp=25565 tcp://localhost:25565
+  TS serve --bg --http=80 http://localhost:8080
+}
+
+down() {
+  TS serve reset 2>/dev/null
+  TS down 2>/dev/null
+  tmux kill-session -t ts 2>/dev/null
+  any_running || termux-wake-unlock 2>/dev/null
+}
+
+start_one() {
+  termux-wake-lock 2>/dev/null
+  case "$1" in
+    mc)
+      [ -f "$ROOT/mc/paper.jar" ] || { log "Нет paper.jar. Запусти: pn setup"; exit 1; }
+      has mc || tmux new -d -s mc "cd $ROOT/mc && exec java -Xms256M -Xmx$MC_MEM -jar paper.jar nogui"
+      ;;
+    web)
+      has web || tmux new -d -s web \
+        "cd $ROOT/www && if [ -f package.json ]; then exec npm start; else exec python -m http.server 8080; fi"
+      ;;
+    bot)
+      has bot || tmux new -d -s bot \
+        "cd $ROOT/bot && if [ -f run.sh ]; then exec bash run.sh; elif [ -f main.py ]; then exec python main.py; elif [ -f bot.py ]; then exec python bot.py; else exec npm start; fi"
+      ;;
+    *) log "Неизвестный сервис: $1"; exit 1 ;;
+  esac
+}
+
+stop_one() {
+  case "$1" in
+    mc)
+      if has mc; then
+        tmux send-keys -t mc stop Enter     # корректно сохраняем мир
+        for _ in $(seq 20); do has mc || break; sleep 1; done
+        tmux kill-session -t mc 2>/dev/null
+      fi
+      ;;
+    web|bot) tmux kill-session -t "$1" 2>/dev/null ;;
+    *) log "Неизвестный сервис: $1"; exit 1 ;;
+  esac
+  has ts || any_running || termux-wake-unlock 2>/dev/null
+}
+
+deploy() {
+  id="$1"; url="$2"
+  case "$id" in web) dir=www ;; bot) dir=bot ;; *) log "deploy: только web или bot"; exit 1 ;; esac
+  case "$url" in https://*) ;; *) log "Нужна https-ссылка"; exit 1 ;; esac
+
+  if [ -d "$ROOT/$dir/.git" ]; then
+    git -C "$ROOT/$dir" pull --ff-only
+  else
+    [ -d "$ROOT/$dir" ] && mv "$ROOT/$dir" "$ROOT/$dir.bak.$(date +%s)"
+    git clone --depth 1 "$url" "$ROOT/$dir"
+  fi
+
+  cd "$ROOT/$dir" || exit 1
+  [ -f requirements.txt ] && pip install -r requirements.txt
+  [ -f package.json ] && npm install --omit=dev
+
+  if has "$id"; then stop_one "$id"; start_one "$id"; fi
+  log "Код $id обновлён"
+}
+
+status() {
+  for s in ts mc web bot; do
+    if has "$s"; then echo "$s: запущен"; else echo "$s: остановлен"; fi
+  done
+}
+
+case "${1:-}" in
+  setup)  setup ;;
+  up)     up ;;
+  down)   down ;;
+  start)  start_one "${2:-}" ;;
+  stop)   stop_one "${2:-}" ;;
+  deploy) deploy "${2:-}" "${3:-}" ;;
+  status) status ;;
+  *) echo "Использование: pn setup | up | down | start <id> | stop <id> | deploy <id> <url> | status" ;;
+esac
