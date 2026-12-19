@@ -1,0 +1,466 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# PocketNode 0.2: менеджер серверов в Termux.
+# Вызывается приложением (RUN_COMMAND) и вручную: bash ~/pocketnode/pn <команда>
+#
+#   setup                         первая установка (пакеты, настройка Termux, Paper)
+#   up | down                     сеть Tailscale: поднять / опустить
+#   start|stop|restart <id>       id: mc | web | bot
+#   mc-install <paper|fabric> <версия|latest> [accept]   поставить ядро Minecraft
+#   import <web|bot|mod> <файл>   файл из Download/PocketNode (zip сайта/бота, jar мода)
+#   deploy <web|bot> <git-url>    git clone / pull
+#   mc-cmd <команда...>           команда в консоль Minecraft (op, whitelist add ...)
+#   log <id> [строк]              хвост лога
+#   props k=v [k=v...]            записать server.properties
+#   set-mem <1G|2G|...>           память Minecraft
+#   list | remove <файл>          список / удаление модов (плагинов)
+#   backup                        бэкап мира
+#   doctor | status | ip          диагностика
+
+VERSION="0.2.0"
+ROOT="$HOME/pocketnode"
+CONF="$ROOT/pn.conf"
+LOGS="$ROOT/logs"
+SHARED="/sdcard/Download/PocketNode"
+UA="PocketNode/$VERSION (https://github.com/melstroy985/PocketNode)"
+
+MC_CORE="paper"
+MC_VER=""
+MC_MEM="1G"
+HOSTNAME_TS="pocketnode"
+[ -f "$CONF" ] && . "$CONF"
+
+TS() { tailscale --socket="$ROOT/ts.sock" "$@"; }
+has() { tmux has-session -t "$1" 2>/dev/null; }
+log() { printf '%s\n' "$*"; }
+die() { printf 'Ошибка: %s\n' "$*"; exit 1; }
+any_running() { has mc || has web || has bot; }
+valid_id() { case "$1" in mc|web|bot) return 0 ;; *) return 1 ;; esac; }
+safe_name() { case "$1" in ""|*[!A-Za-z0-9._+-]*|*..*|.*) return 1 ;; *) return 0 ;; esac; }
+mods_dir() { if [ "$MC_CORE" = "fabric" ]; then echo mods; else echo plugins; fi; }
+
+setconf() {
+  case "$1" in MC_CORE|MC_VER|MC_MEM) ;; *) die "неизвестная настройка $1" ;; esac
+  case "$2" in *[!A-Za-z0-9._-]*) die "недопустимое значение: $2" ;; esac
+  mkdir -p "$ROOT"; touch "$CONF"
+  grep -v "^$1=" "$CONF" > "$CONF.tmp"
+  printf '%s="%s"\n' "$1" "$2" >> "$CONF.tmp"
+  mv "$CONF.tmp" "$CONF"
+}
+
+# Запуск сервиса в tmux с логом в ~/pocketnode/logs/<имя>.log
+launch() { # имя каталог команда
+  has "$1" && return 0
+  mkdir -p "$LOGS"; : > "$LOGS/$1.log"
+  tmux new -d -s "$1" "cd '$2' && ( $3 ) 2>&1 | tee -a '$LOGS/$1.log'" >/dev/null 2>&1 </dev/null
+}
+
+# ---------- Minecraft: загрузка ядра ----------
+
+paper_jar() { # версия|latest
+  local api="https://fill.papermc.io/v3/projects/paper" versions v url=""
+  if [ "$1" = "latest" ]; then
+    versions=$(curl -fsSL -A "$UA" "$api" | jq -r '.versions[][]' | sort -Vr | head -n 15)
+  else
+    versions="$1"
+  fi
+  [ -n "$versions" ] || return 1
+  for v in $versions; do
+    url=$(curl -fsSL -A "$UA" "$api/versions/$v/builds" \
+      | jq -r 'first(.[] | select(.channel=="STABLE") | .downloads."server:default".url) // empty')
+    [ -n "$url" ] && break
+  done
+  [ -n "$url" ] || { log "Не нашёл стабильную сборку Paper для: $1"; return 1; }
+  curl -fSL -A "$UA" -o "$ROOT/mc/server.jar.tmp" "$url" || return 1
+  mv "$ROOT/mc/server.jar.tmp" "$ROOT/mc/server.jar"
+  RESOLVED="$v"
+}
+
+fabric_jar() { # версия|latest
+  local m="https://meta.fabricmc.net/v2/versions" v="$1" loader inst
+  if [ "$v" = "latest" ]; then
+    v=$(curl -fsSL "$m/game" | jq -r 'first(.[] | select(.stable)) | .version')
+  fi
+  loader=$(curl -fsSL "$m/loader" | jq -r 'first(.[] | select(.stable)) | .version')
+  inst=$(curl -fsSL "$m/installer" | jq -r 'first(.[] | select(.stable)) | .version')
+  for x in "$v" "$loader" "$inst"; do
+    [ -n "$x" ] && [ "$x" != "null" ] || { log "Не удалось получить версии Fabric"; return 1; }
+  done
+  curl -fSL -o "$ROOT/mc/server.jar.tmp" "$m/loader/$v/$loader/$inst/server/jar" || return 1
+  mv "$ROOT/mc/server.jar.tmp" "$ROOT/mc/server.jar"
+  RESOLVED="$v"
+}
+
+mc_install() { # ядро версия [accept]
+  local core="${1:-paper}" ver="${2:-latest}" accept="$3"
+  case "$core" in paper|fabric) ;; *) die "ядро: paper или fabric" ;; esac
+  case "$ver" in ""|*[!A-Za-z0-9._-]*) die "странная версия: $ver" ;; esac
+  command -v jq >/dev/null && command -v curl >/dev/null || die "нет jq/curl: выполни pn setup"
+  has mc && die "сначала останови Minecraft"
+  mkdir -p "$ROOT/mc/mods" "$ROOT/mc/plugins"
+  log "Скачиваю $core ($ver)..."
+  RESOLVED=""
+  if [ "$core" = "paper" ]; then paper_jar "$ver"; else fabric_jar "$ver"; fi \
+    || die "не удалось скачать сервер. Проверь интернет и версию"
+  setconf MC_CORE "$core"
+  setconf MC_VER "$RESOLVED"
+  if [ "$accept" = "accept" ]; then echo "eula=true" > "$ROOT/mc/eula.txt"; fi
+  if [ ! -f "$ROOT/mc/server.properties" ]; then
+    printf '%s\n' "view-distance=6" "simulation-distance=4" "max-players=10" "motd=PocketNode" \
+      > "$ROOT/mc/server.properties"
+  fi
+  log "Готово: $core $RESOLVED"
+  [ "$accept" = "accept" ] || log "Нужно принять EULA (в приложении: галочка при установке)"
+}
+
+mc_cmd() {
+  has mc || die "Minecraft не запущен"
+  [ -n "$*" ] || die "пустая команда"
+  tmux send-keys -t mc -l -- "$*"
+  tmux send-keys -t mc Enter
+  log "Отправлено: $*"
+}
+
+props() {
+  local f="$ROOT/mc/server.properties" kv k v
+  mkdir -p "$ROOT/mc"; touch "$f"
+  for kv in "$@"; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    case "$k" in ""|*[!a-z0-9.-]*) die "недопустимый ключ: $k" ;; esac
+    case "$v" in *[!A-Za-z0-9._-]*) die "недопустимое значение для $k" ;; esac
+    grep -v "^$k=" "$f" > "$f.tmp"
+    printf '%s=%s\n' "$k" "$v" >> "$f.tmp"
+    mv "$f.tmp" "$f"
+  done
+  log "server.properties обновлён. Применится после перезапуска Minecraft"
+}
+
+set_mem() {
+  case "$1" in [1-9]G|[1-9][0-9][0-9]M|[1-9][0-9][0-9][0-9]M) ;; *) die "память: 1G, 2G, 1500M ..." ;; esac
+  setconf MC_MEM "$1"
+  log "Память Minecraft: $1 (применится после перезапуска)"
+}
+
+backup() {
+  local lvl out items="" p
+  mkdir -p "$ROOT/backups"
+  lvl=$(grep '^level-name=' "$ROOT/mc/server.properties" 2>/dev/null | cut -d= -f2)
+  lvl="${lvl:-world}"
+  out="$ROOT/backups/mc-$(date +%Y%m%d-%H%M%S).zip"
+  if has mc; then mc_cmd "save-off" >/dev/null; mc_cmd "save-all" >/dev/null; sleep 6; fi
+  cd "$ROOT/mc" || die "нет папки mc"
+  for p in "$lvl" "${lvl}_nether" "${lvl}_the_end" mods plugins server.properties; do
+    [ -e "$p" ] && items="$items $p"
+  done
+  [ -n "$items" ] || { has mc && mc_cmd "save-on" >/dev/null; die "нечего сохранять: мир ещё не создан"; }
+  zip -rq "$out" $items
+  has mc && mc_cmd "save-on" >/dev/null
+  ls -t "$ROOT"/backups/mc-*.zip 2>/dev/null | tail -n +6 | xargs -r rm -f
+  if mkdir -p "$SHARED/backups" 2>/dev/null && cp "$out" "$SHARED/backups/" 2>/dev/null; then
+    log "Бэкап: $out"
+    log "Копия в памяти телефона: Download/PocketNode/backups/"
+  else
+    log "Бэкап: $out (копия в Download не сделана: нет доступа к памяти)"
+  fi
+}
+
+list_mods() { ls -1 "$ROOT/mc/$(mods_dir)" 2>/dev/null || log "(пусто)"; }
+remove_mod() {
+  safe_name "$1" || die "недопустимое имя"
+  [ -f "$ROOT/mc/$(mods_dir)/$1" ] || die "нет такого файла в $(mods_dir)"
+  rm -f "$ROOT/mc/$(mods_dir)/$1"
+  log "Удалено: $1 (перезапусти Minecraft)"
+}
+
+# ---------- Сеть ----------
+
+up() {
+  termux-wake-lock 2>/dev/null
+  if ! command -v tailscaled >/dev/null 2>&1; then
+    # Пакета tailscale в Termux нет: сеть даёт обычное приложение Tailscale на телефоне.
+    log "Режим: приложение Tailscale. Включи его на телефоне."
+    log "Адрес сервера: IP телефона в Tailscale (100.x.x.x), порт 25565."
+    return 0
+  fi
+  has ts || tmux new -d -s ts \
+    "exec tailscaled --tun=userspace-networking --socket=$ROOT/ts.sock --state=$ROOT/ts.state" \
+    >/dev/null 2>&1 </dev/null
+  for _ in $(seq 15); do [ -S "$ROOT/ts.sock" ] && break; sleep 1; done
+  [ -S "$ROOT/ts.sock" ] || die "tailscaled не стартовал. Смотри: pn doctor"
+
+  # Если уже вошли, `up` завершится сам. Если нет, он напечатает ссылку входа и будет ждать.
+  : > "$ROOT/ts-up.log"
+  nohup tailscale --socket="$ROOT/ts.sock" up --hostname="$HOSTNAME_TS" \
+    >"$ROOT/ts-up.log" 2>&1 </dev/null &
+
+  local ip="" url="" i
+  for i in $(seq 40); do
+    ip=$(TS ip -4 2>/dev/null | head -n 1)
+    [ -n "$ip" ] && break
+    url=$(grep -o 'https://login\.tailscale\.com/[^ ]*' "$ROOT/ts-up.log" | head -n 1)
+    [ -n "$url" ] && break
+    sleep 1
+  done
+
+  if [ -n "$ip" ]; then
+    expose
+    log "Узел в сети. Адрес Tailscale: $ip"
+  elif [ -n "$url" ]; then
+    am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1
+    # После входа пробросим порты автоматически.
+    nohup bash "$ROOT/pn" expose-wait >/dev/null 2>&1 </dev/null &
+    log "Нужен вход в Tailscale (один раз). Открой ссылку:"
+    log "$url"
+  else
+    log "Tailscale не ответил за 40 секунд. Содержимое лога:"
+    cat "$ROOT/ts-up.log"
+    exit 1
+  fi
+}
+
+# Userspace-режим: входящие подключения нужно пробросить явно.
+expose() {
+  TS serve --bg --tcp=25565 tcp://localhost:25565 >/dev/null 2>&1
+  TS serve --bg --http=80 http://localhost:8080 >/dev/null 2>&1
+}
+
+expose_wait() {
+  local i
+  for i in $(seq 150); do
+    [ -n "$(TS ip -4 2>/dev/null | head -n 1)" ] && { expose; return; }
+    sleep 2
+  done
+}
+
+down() {
+  command -v tailscaled >/dev/null 2>&1 || { any_running || termux-wake-unlock 2>/dev/null; log "Готово"; return 0; }
+  TS serve reset 2>/dev/null
+  TS down 2>/dev/null
+  tmux kill-session -t ts 2>/dev/null
+  any_running || termux-wake-unlock 2>/dev/null
+  log "Сеть выключена"
+}
+
+# ---------- Сервисы ----------
+
+start_one() {
+  valid_id "$1" || die "неизвестный сервис: $1 (mc, web или bot)"
+  termux-wake-lock 2>/dev/null
+  case "$1" in
+    mc)
+      if [ ! -f "$ROOT/mc/server.jar" ] && [ -f "$ROOT/mc/paper.jar" ]; then
+        mv "$ROOT/mc/paper.jar" "$ROOT/mc/server.jar"
+      fi
+      [ -f "$ROOT/mc/server.jar" ] || die "нет server.jar. Открой «Minecraft → Установить» в приложении"
+      grep -qs '^eula=true' "$ROOT/mc/eula.txt" || die "не принят EULA. Переустанови сервер с галочкой EULA"
+      launch mc "$ROOT/mc" "exec java -XX:+UseSerialGC -Xms256M -Xmx$MC_MEM -jar server.jar nogui"
+      ;;
+    web)
+      mkdir -p "$ROOT/www"
+      launch web "$ROOT/www" 'if [ -f package.json ]; then exec npm start; elif [ -f app.py ]; then exec python app.py; elif [ -f server.py ]; then exec python server.py; else exec python -m http.server 8080; fi'
+      ;;
+    bot)
+      mkdir -p "$ROOT/bot"
+      launch bot "$ROOT/bot" 'if [ -f run.sh ]; then exec bash run.sh; elif [ -f main.py ]; then exec python main.py; elif [ -f bot.py ]; then exec python bot.py; elif [ -f package.json ]; then exec npm start; else echo "В папке бота нет run.sh, main.py, bot.py или package.json"; fi'
+      ;;
+  esac
+  sleep 3
+  if has "$1"; then
+    log "$1: запущен"
+  else
+    log "$1: сразу завершился. Последние строки лога:"
+    tail -n 8 "$LOGS/$1.log" 2>/dev/null
+    if grep -qs 'UnsupportedClassVersionError' "$LOGS/$1.log"; then
+      log ""
+      log "Нужна более новая Java. Попробуй: pkg install openjdk-25"
+      log "Или поставь версию Minecraft пониже (Minecraft → Установить)."
+    fi
+    exit 1
+  fi
+}
+
+stop_one() {
+  valid_id "$1" || die "неизвестный сервис: $1"
+  case "$1" in
+    mc)
+      if has mc; then
+        tmux send-keys -t mc -l -- "stop"; tmux send-keys -t mc Enter   # корректно сохраняем мир
+        for _ in $(seq 25); do has mc || break; sleep 1; done
+        tmux kill-session -t mc 2>/dev/null
+      fi
+      ;;
+    *) tmux kill-session -t "$1" 2>/dev/null ;;
+  esac
+  has ts || any_running || termux-wake-unlock 2>/dev/null
+  log "$1: остановлен"
+}
+
+show_log() {
+  local n
+  valid_id "$1" || die "лог: mc, web или bot"
+  case "$2" in ""|*[!0-9]*) n=60 ;; *) n="$2" ;; esac
+  [ -f "$LOGS/$1.log" ] || { log "(лога нет: сервис ещё не запускался)"; return; }
+  tail -n "$n" "$LOGS/$1.log" | sed -E 's/\x1B\[[0-9;?]*[A-Za-z]//g'
+}
+
+# ---------- Загрузка кода и файлов ----------
+
+post_deploy() { # каталог id
+  cd "$ROOT/$1" || exit 1
+  [ -f requirements.txt ] && pip install -r requirements.txt
+  [ -f package.json ] && npm install --omit=dev
+  if has "$2"; then stop_one "$2"; start_one "$2"; fi
+}
+
+unpack_into() { # каталог файл
+  local d="$ROOT/$1" src="$2" tmp inner n
+  tmp=$(mktemp -d "$ROOT/.imp.XXXXXX")
+  case "$src" in
+    *.zip) unzip -q -o "$src" -d "$tmp" || { rm -rf "$tmp"; die "не удалось распаковать zip"; } ;;
+    *.tar.gz|*.tgz) tar -xzf "$src" -C "$tmp" || { rm -rf "$tmp"; die "не удалось распаковать архив"; } ;;
+    *) cp "$src" "$tmp/" ;;
+  esac
+  rm -rf "$tmp/__MACOSX"
+  inner="$tmp"
+  n=$(ls -A "$tmp" | wc -l)
+  if [ "$n" = "1" ] && [ -d "$tmp/$(ls -A "$tmp")" ]; then inner="$tmp/$(ls -A "$tmp")"; fi
+  [ -d "$d" ] && mv "$d" "$d.bak.$(date +%s)"
+  mkdir -p "$d"
+  cp -a "$inner"/. "$d"/
+  rm -rf "$tmp"
+  ls -dt "$d".bak.* 2>/dev/null | tail -n +3 | xargs -r rm -rf
+}
+
+import_file() { # вид файл
+  local kind="$1" f="$2" src dir
+  safe_name "$f" || die "недопустимое имя файла: $f"
+  src="$SHARED/$f"
+  [ -f "$src" ] || die "файл не найден: $src. Нужен доступ Termux к памяти (termux-setup-storage)"
+  case "$kind" in
+    web) unpack_into www "$src"; rm -f "$src"; post_deploy www web; log "Сайт обновлён" ;;
+    bot) unpack_into bot "$src"; rm -f "$src"; post_deploy bot bot; log "Бот обновлён" ;;
+    mod)
+      case "$f" in *.jar) ;; *) die "для модов/плагинов нужен .jar файл" ;; esac
+      dir="$ROOT/mc/$(mods_dir)"
+      mkdir -p "$dir"
+      # убираем префикс с меткой времени, который добавляет приложение
+      cp "$src" "$dir/${f#*_}" && rm -f "$src"
+      log "Установлено в $(mods_dir): ${f#*_}. Перезапусти Minecraft"
+      ;;
+    *) die "вид: web, bot или mod" ;;
+  esac
+}
+
+deploy() {
+  local id="$1" url="$2" dir
+  case "$id" in web) dir=www ;; bot) dir=bot ;; *) die "deploy: только web или bot" ;; esac
+  case "$url" in https://*) ;; *) die "нужна https-ссылка" ;; esac
+  if [ -d "$ROOT/$dir/.git" ]; then
+    git -C "$ROOT/$dir" pull --ff-only || die "git pull не удался"
+  else
+    [ -d "$ROOT/$dir" ] && mv "$ROOT/$dir" "$ROOT/$dir.bak.$(date +%s)"
+    git clone --depth 1 "$url" "$ROOT/$dir" || die "git clone не удался"
+  fi
+  post_deploy "$dir" "$id"
+  log "Код $id обновлён"
+}
+
+# ---------- Установка и диагностика ----------
+
+setup() {
+  mkdir -p "$ROOT"/{mc,www,bot,logs,backups}
+  if [ "$(readlink -f "$0")" != "$ROOT/pn" ]; then cp "$0" "$ROOT/pn"; fi
+  chmod +x "$ROOT/pn"
+
+  # Разрешаем приложению PocketNode запускать команды в Termux.
+  mkdir -p "$HOME/.termux"
+  touch "$HOME/.termux/termux.properties"
+  grep -v '^allow-external-apps' "$HOME/.termux/termux.properties" > "$HOME/.termux/termux.properties.tmp"
+  echo 'allow-external-apps=true' >> "$HOME/.termux/termux.properties.tmp"
+  mv "$HOME/.termux/termux.properties.tmp" "$HOME/.termux/termux.properties"
+  termux-reload-settings 2>/dev/null
+
+  [ -d "$HOME/storage" ] || termux-setup-storage
+
+  log "Обновляю и устанавливаю пакеты (несколько минут)..."
+  export DEBIAN_FRONTEND=noninteractive
+  pkg update -y && pkg upgrade -y -o Dpkg::Options::="--force-confold"
+  pkg install -y openjdk-21 nodejs python git tmux jq curl unzip zip \
+    || die "не удалось поставить пакеты. Если видишь ошибку про зеркало: termux-change-repo"
+  # Tailscale ставим отдельно: на некоторых зеркалах его нет, остальное должно работать и без него.
+  if ! command -v tailscaled >/dev/null 2>&1; then
+    pkg install -y tailscale 2>/dev/null \
+      || log "Пакета tailscale в Termux нет. Это нормально: поставь обычное приложение Tailscale на телефон."
+  fi
+
+  [ -f "$ROOT/www/index.html" ] || echo '<h1>PocketNode работает</h1>' > "$ROOT/www/index.html"
+
+  if [ ! -f "$ROOT/mc/server.jar" ] && [ ! -f "$ROOT/mc/paper.jar" ]; then
+    local a="" acc=""
+    if [ -t 0 ]; then
+      printf 'Принимаешь Minecraft EULA (https://aka.ms/MinecraftEULA)? [y/N] '
+      read -r a
+    fi
+    if [ "$a" = "y" ] || [ "$a" = "Y" ]; then acc="accept"; fi
+    mc_install paper latest "$acc"
+  fi
+  log "Готово. Вернись в приложение PocketNode."
+}
+
+doctor() {
+  log "PocketNode $VERSION"
+  log "--- Пакеты ---"
+  for c in java node python git tmux jq curl unzip zip tailscale tailscaled; do
+    if command -v "$c" >/dev/null 2>&1; then log "ok   $c"; else log "НЕТ  $c"; fi
+  done
+  java -version 2>&1 | head -n 1
+  log "--- Termux ---"
+  if grep -qs '^allow-external-apps *= *true' "$HOME/.termux/termux.properties"; then
+    log "ok   allow-external-apps"
+  else
+    log "НЕТ  allow-external-apps (выполни pn setup)"
+  fi
+  if [ -r /sdcard/Download ]; then log "ok   доступ к памяти"; else log "НЕТ  доступа к памяти (termux-setup-storage)"; fi
+  awk '/MemAvailable/ {printf "Свободно памяти: %d МБ\n", $2/1024}' /proc/meminfo 2>/dev/null
+  log "--- Minecraft ---"
+  if [ -f "$ROOT/mc/server.jar" ]; then log "ok   server.jar ($MC_CORE $MC_VER), память $MC_MEM"; else log "НЕТ  server.jar"; fi
+  if grep -qs '^eula=true' "$ROOT/mc/eula.txt"; then log "ok   EULA принят"; else log "НЕТ  EULA не принят"; fi
+  log "--- Сервисы ---"
+  status
+  log "--- Сеть ---"
+  if [ -S "$ROOT/ts.sock" ]; then TS status 2>&1 | head -n 5; else log "tailscaled не запущен (включи узел в приложении)"; fi
+}
+
+status() {
+  local s
+  for s in ts mc web bot; do
+    if has "$s"; then log "$s: запущен"; else log "$s: остановлен"; fi
+  done
+}
+
+cmd="${1:-help}"
+shift 2>/dev/null
+case "$cmd" in
+  setup)       setup ;;
+  up)          up ;;
+  down)        down ;;
+  start)       start_one "$1" ;;
+  stop)        stop_one "$1" ;;
+  restart)     valid_id "$1" || die "неизвестный сервис: $1"; stop_one "$1"; start_one "$1" ;;
+  mc-install)  mc_install "$1" "$2" "$3" ;;
+  mc-cmd)      mc_cmd "$@" ;;
+  import)      import_file "$1" "$2" ;;
+  deploy)      deploy "$1" "$2" ;;
+  log)         show_log "$1" "$2" ;;
+  props)       props "$@" ;;
+  set-mem)     set_mem "$1" ;;
+  list)        list_mods ;;
+  remove)      remove_mod "$1" ;;
+  backup)      backup ;;
+  doctor)      doctor ;;
+  status)      status ;;
+  ip)          TS ip -4 ;;
+  net)         if [ -S "$ROOT/ts.sock" ]; then TS status 2>&1 | head -n 8; else log "сеть выключена"; fi ;;
+  expose-wait) expose_wait ;;
+  version)     echo "$VERSION" ;;
+  *)           echo "pn $VERSION: setup | up | down | start|stop|restart <id> | mc-install | import | deploy | mc-cmd | log | props | set-mem | list | remove | backup | doctor | status | ip" ;;
+esac
